@@ -1,0 +1,1125 @@
+package org.firstinspires.ftc.teamcode;
+
+import android.util.Size;
+import com.qualcomm.robotcore.util.Range;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Color;
+import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
+import org.firstinspires.ftc.robotcore.internal.camera.calibration.CameraCalibration;
+import org.firstinspires.ftc.vision.VisionPortal;
+import org.firstinspires.ftc.vision.VisionProcessor;
+import org.opencv.core.*;
+import org.opencv.imgproc.Imgproc;
+import java.util.*;
+import com.qualcomm.hardware.rev.RevColorSensorV3;
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
+import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.util.ElapsedTime;
+
+//@Autonomous(name="Auto WC V7 - RED", group="BIOBUZZ")
+public class AutoWCV7 extends LinearOpMode {
+    // Inches. Internal heading is intake direction, CCW from +X (V1).
+    // Driver-facing heading is launcher clockwise from +Y.
+    static final double WALL=70.67, WIDTH=18, LENGTH=18, START_X=12.67;
+    static final double CENTER_BUFFER=1, ROW=56.5, TURN_X=15.5, LANE_X=43;
+    // Provisional central keep-out from diagram, verify against field.
+    static final double HIVE_X=25, HIVE_Y=21;
+    // Provisional tuning values in inches, seconds and degrees.
+    static final double TOP_SPEED=40, DECEL=55, LATENCY=.08;
+    static final double TURN_RATE=220, TURN_DECEL=650;
+    boolean top=false, park=false;
+    double side, wallSide, launchX, launchY, launchH, startH, startYaw;
+    boolean launchPoseSaved=false;
+    static final class Zone {
+        final double minX,maxX,minY,maxY;
+        Zone(double a,double b,double c,double d){minX=a;maxX=b;minY=c;maxY=d;}
+        double centerY(){return (minY+maxY)/2;}
+    }
+    static final Zone RED_ZONE=new Zone(-WALL,-59.67,23.56,46.56);
+    static final Zone BLUE_ZONE=new Zone(59.67,WALL,-46.56,-23.56);
+    static double extent(double angle){
+        double a=Math.toRadians(angle);
+        return (WIDTH*Math.abs(Math.sin(a))+LENGTH*Math.abs(Math.cos(a)))/2;
+    }
+    static boolean fits(double side,double x,double y,double h){
+        double e=extent(h);
+        return side*x-e>=CENTER_BUFFER-1e-6 && Math.abs(x)+e<=WALL+1e-6
+            && Math.abs(y)+e<=WALL+1e-6
+            && (Math.abs(x)>HIVE_X+e || Math.abs(y)>HIVE_Y+e);
+    }
+    static double speedLimit(double distance,double decel){
+        double loss=LATENCY*decel;
+        return Math.sqrt(loss*loss+2*decel*Math.max(0,distance))-loss;
+    }
+    double velocity,omega;
+    long lastSample;
+    double sampleDistance,sampleAngle;
+    void sample(double distance,double degrees){
+        sampleDistance+=distance;sampleAngle+=degrees;
+        long now=System.nanoTime();
+        double dt=(now-lastSample)*1e-9;
+        if(dt>=.012){
+            velocity=sampleDistance/dt;omega=sampleAngle/dt;
+            lastSample=now;sampleDistance=sampleAngle=0;
+        }
+    }
+    boolean halt(String reason){
+        robot.stopDrive(); failure=reason;valid=false;return false;
+    }
+    // Check the moving footprint along the estimated braking arc.
+    boolean clear(double v,double w){
+        double d=v*(LATENCY+Math.abs(v)/(2*DECEL));
+        double a=w*(LATENCY+Math.abs(w)/(2*TURN_DECEL));
+        int n=(int)Math.ceil(Math.max(1,Math.max(Math.abs(d)*4,Math.abs(a))));
+        if(n>1000)return false;
+        double px=x,py=y;
+        for(int i=1;i<=n;i++){
+            double rad=Math.toRadians(h+a*(i-.5)/n);
+            px+=d*Math.cos(rad)/n;py+=d*Math.sin(rad)/n;
+            if(!fits(side,px,py,h+a*i/n))return false;
+        }
+        return true;
+    }
+    boolean drive(double p,double steer){
+        if(!Double.isFinite(p)||!Double.isFinite(steer)||!active() || !fits(side,x,y,h))return halt("Outside pose limits or inactive");
+        if(!clear(velocity,omega)){robot.stopDrive();mapWarning="Braking at boundary";return false;}
+        for(double k=1;k>.09;k*=.8){
+            if(clear(p*k*TOP_SPEED,steer*k*TURN_RATE/TURN_COMMAND_SIGN)){
+                robot.arcadeDrive(p*k,steer*k);return true;
+            }
+        }
+        robot.stopDrive();mapWarning="Blocked by field map";return false;
+    }
+    static final double YAW_SIGN=1, TURN_COMMAND_SIGN=-1, LEFT_SIGN=1, RIGHT_SIGN=1;
+    static final double HYSTERESIS_CM=.3, CENTER=320, HALF_WIDTH=140, ENTRY_Y=365;
+    static final double TARGET_RPM = 2700.0;
+    static final double MIN_RPM = 2600.0;
+    static final double SPINUP_RPM = 2650.0;
+    static final double TICKS_PER_REV = 28.0;
+    static final int TARGET_COUNT = 3;
+    static final double TIMEOUT_SEC = 4.5;
+    static final double RETURN_RESERVE_RED = 14.0, RETURN_RESERVE_BLUE = 18.0;
+    static final double FIRST_EXIT_SEC = 0.20; // flywheel only; feeder stops at third passage
+    static final double FIRST_INTAKE_PULSE_SEC = 0.40;
+    static final double FIRST_INTAKE_REST_SEC = 0.50;
+    static final double FIRST_CLEAR_SEC = 0.50;
+    static final double DEFAULT_THRESHOLD_CM = 5.0;
+
+    static final double FEEDER_LEAD_SEC = 0.20;
+    static final double INTAKE_PULSE_SEC = 0.30;
+    static final double INTAKE_REST_SEC = 0.60;
+    static final double CLEAR_SEC = 0.60;
+    static final double FINAL_CLEAR_SEC = 0.75;
+    static final double LAUNCH_DEBOUNCE_SEC = 0.025;
+
+    final RobotHardware robot=new RobotHardware();
+    
+    RevColorSensorV3 sensor; ElapsedTime match;
+    VisionPortal portal; Vision vision;
+    static final double CAMERA_YAW_SIGN=-1, CAMERA_HFOV=60, CAMERA_MAX_ANGLE=12;
+    double x,y,h,lastYaw,threshold=6.0; int l,r,count; boolean valid=true;
+    String state="INIT", failure="", mapWarning=""; int alliance=0;
+   // @Autonomous(name="Auto WC V7 - BLUE", group="BIOBUZZ")
+    public static class Blue extends AutoWCV7 {
+        @Override protected int selectedAlliance(){return 1;}
+    }
+    protected int selectedAlliance(){return 0;}
+    static double wrap(double a){return Math.toDegrees(Math.atan2(Math.sin(Math.toRadians(a)),Math.cos(Math.toRadians(a))));}
+    static double clip(double a,double b){return Math.max(-b,Math.min(b,a));}
+    double collectionDeadline(){return 29-(park?7:(side==wallSide?RETURN_RESERVE_RED:RETURN_RESERVE_BLUE));}
+    boolean active(){return opModeIsActive() && match.seconds()<29 && valid;}
+    void initPose(){
+        side=alliance==0?-1:1;wallSide=top?1:-1;
+        x=side*START_X;y=wallSide*(WALL-LENGTH/2);h=wallSide*90;startH=h;
+        lastYaw=robot.getHeading();startYaw=lastYaw;l=robot.getLeftTicks();r=robot.getRightTicks();
+        lastSample=System.nanoTime();valid=Double.isFinite(lastYaw);
+    }
+    void updatePose(){double yaw=robot.getHeading();int nl=robot.getLeftTicks(),nr=robot.getRightTicks();
+        double scale=RobotHardware.TICKS_PER_INCH*RobotHardware.DRIVE_CALIBRATION;
+        if(!Double.isFinite(yaw)||!Double.isFinite(scale)||scale<=0){valid=false;return;}
+        double dh=YAW_SIGN*wrap(yaw-lastYaw), d=(LEFT_SIGN*(nl-l)+RIGHT_SIGN*(nr-r))/(2*scale);
+        sample(d,dh);double mid=Math.toRadians(h+dh/2);x+=d*Math.cos(mid);y+=d*Math.sin(mid);h=wrap(h+dh);lastYaw=yaw;l=nl;r=nr;
+    }
+    void report(double tx,double ty){telemetry.addData("State",state);telemetry.addData("Pose X Y heading","%.2f %.2f %.1f",x,y,wrap(-90-h));telemetry.addData("Target","%.2f %.2f",tx,ty);telemetry.addData("Audience wall center distance",y+WALL);telemetry.addData("Pollen passages",count+" / 3");telemetry.addData("Collection deadline (match sec)",collectionDeadline());telemetry.addData("Time left","%.1f",29-match.seconds());telemetry.addData("Failure",failure);telemetry.addData("Map warning",mapWarning);telemetry.update();}
+    boolean fail(String why){failure=why;return false;}
+    boolean turn(double target){
+        ElapsedTime timer=new ElapsedTime();
+        // Garden steering can correct a small residual heading error.
+        // Preserve the original precision for shooting and other turns.
+        double tolerance = ("GARDEN TRANSIT".equals(state) || state.startsWith("RETURN - TRANSIT")) ? 4.0 : 1.5;
+        try{
+            while(active()&&timer.seconds()<3){
+                updatePose();
+                double e=wrap(target-h);
+                telemetry.addData("Turn target / error", "%.1f / %.1f", target, e);
+                if(Math.abs(e)<=tolerance && Math.abs(omega)<12)return true;
+                double limit=Math.min(.90,speedLimit(Math.abs(e),TURN_DECEL)/TURN_RATE);
+                double p=Math.copySign(Math.max(.12,limit),e);
+                if(Math.abs(e)<=tolerance || (omega*e>0 && Math.abs(omega)>limit*TURN_RATE+5))
+                    robot.stopDrive();
+                else drive(0,TURN_COMMAND_SIGN*p);
+                report(x,y);sleep(12);
+            }
+            return halt("Turn blocked or timed out");
+        }finally{robot.stopDrive();updatePose();}
+    }
+    boolean leg(double tx,double ty,boolean reverse){
+        updatePose();
+        double dist=Math.hypot(tx-x,ty-y);
+        boolean garden = "GARDEN TRANSIT".equals(state);
+        double arrival = garden ? 1.25 : (state.startsWith("RETURN - TRANSIT") ? 1.0 : .55);
+        if(dist<=arrival)return active();
+        double bearing=Math.toDegrees(Math.atan2(ty-y,tx-x));
+        double target=wrap(bearing+(reverse?180:0));
+        // Validate the segment before commanding a turn or translation.
+        int steps=(int)Math.ceil(dist*4);
+        for(int i=0;i<=steps;i++){
+            double t=(double)i/steps;
+            if(!fits(side,x+(tx-x)*t,y+(ty-y)*t,target))return halt("Invalid route segment");
+        }
+        if(Math.abs(wrap(target-h))>2&&!turn(target))return false;
+        double ux=Math.cos(Math.toRadians(bearing)),uy=Math.sin(Math.toRadians(bearing));
+        ElapsedTime timer=new ElapsedTime(),progress=new ElapsedTime();
+        double best=dist;
+        try{
+            while(active()&&timer.seconds()<7){
+                updatePose();
+                double dx=tx-x,dy=ty-y,remain=dx*ux+dy*uy,cross=dy*ux-dx*uy;
+                double distance=Math.hypot(dx,dy);
+                if(distance<=arrival){
+                    robot.stopDrive();
+                    if(Math.abs(velocity)<2)return true;
+                    sleep(12);continue;
+                }
+                
+                if(distance<best-.1){best=distance;progress.reset();}
+                if(!garden && (progress.seconds()>1.0 || Math.abs(cross)>3))return halt("Waypoint stalled or off course");
+                if(garden && progress.seconds()>1.0)mapWarning="Garden waypoint: correcting course";
+                double e=wrap(target+clip(cross*5,12)*Math.signum(remain)-h);
+                if(garden){
+                    double direct=Math.toDegrees(Math.atan2(dy,dx));
+                    e=wrap(direct+(reverse?180:0)-h);
+                    remain=distance;
+                }
+                double limit=speedLimit(Math.abs(remain),DECEL);
+                double p=Math.copySign(Math.max(.13,Math.min(1,limit/TOP_SPEED)),remain)*(reverse?-1:1);
+                if(Math.abs(velocity)>limit+1 && velocity*p>0)robot.stopDrive();
+                else if(garden && Math.abs(e)>35)drive(0,TURN_COMMAND_SIGN*clip(e*.025,.45));
+                else drive(p,TURN_COMMAND_SIGN*clip(e*.025,garden?.35:.18));
+                report(tx,ty);sleep(12);
+            }
+            return halt("Waypoint timed out");
+        }finally{robot.stopDrive();updatePose();}
+    }
+    // Initial straight reverse: avoid generic waypoint steering at the wall.
+    boolean leaveStartWall(){
+        final double startX=x, targetY=wallSide*55.67, startH=h;
+        final int startL=l, startR=r;
+        ElapsedTime timer=new ElapsedTime();
+        try {
+            while(active() && timer.seconds()<2.5){
+                updatePose();
+                double remaining=wallSide*(y-targetY);
+                telemetry.addData("Start remaining inches",remaining);
+                telemetry.addData("Start encoder delta", "%d / %d",l-startL,r-startR);
+                if(Math.abs(x-startX)>1.0 || Math.abs(wrap(h-startH))>4)
+                    return halt("Initial reverse off course");
+                if(remaining<=.55){robot.stopDrive();return true;}
+                double power=Math.min(.55,Math.max(.25,speedLimit(remaining,DECEL)/TOP_SPEED));
+                if(!drive(-power,0)){
+                    if(!active())return false;
+                    report(startX,targetY);sleep(12);continue;
+                }
+                if(timer.seconds()> .8 && Math.abs(l-startL)+Math.abs(r-startR)<4)
+                    return halt("Initial reverse: no encoder motion");
+                report(startX,targetY);sleep(12);
+            }
+            return halt("Initial reverse timed out");
+        }finally{robot.stopDrive();updatePose();}
+    }
+    boolean routeFits(double tx,double ty){
+        updatePose();
+        double distance=Math.hypot(tx-x,ty-y);
+        if(distance<=.55)return true;
+        double bearing=Math.toDegrees(Math.atan2(ty-y,tx-x));
+        double target=wrap(bearing+(Math.abs(wrap(bearing-h))>90?180:0));
+        double delta=wrap(target-h);
+        int turns=Math.max(1,(int)Math.ceil(Math.abs(delta)));
+        for(int i=0;i<=turns;i++)if(!fits(side,x,y,h+delta*i/turns))return false;
+        int steps=Math.max(1,(int)Math.ceil(distance*4));
+        for(int i=0;i<=steps;i++){
+            double t=(double)i/steps;
+            if(!fits(side,x+(tx-x)*t,y+(ty-y)*t,target))return false;
+        }
+        return true;
+    }
+    boolean go(double tx,double ty){
+        updatePose();
+        double bearing=Math.toDegrees(Math.atan2(ty-y,tx-x));
+        return leg(tx,ty,Math.abs(wrap(bearing-h))>90);
+    }
+    boolean parkRobot(){
+        state="PARK";
+        Zone z=alliance==0?RED_ZONE:BLUE_ZONE;
+        double py=z.centerY();
+        if(!go(side*LANE_X,py)||!turn(side<0?180:0))return false;
+        if(!leg(side*(WALL-LENGTH/2-1),py,false))return false;
+        // Move inward before rotating if the parked footprint would hit the wall.
+        if(Math.abs(x)+extent(45)>WALL || Math.abs(y)+extent(45)>WALL){
+            if(!go(side*(WALL-extent(45)-1),py))return false;
+        }
+        return turn(startH);
+    }
+    // Collection-only geometry. ROW stays at the V6 transit coordinate.
+    // Bring the 18-inch chassis closer to perimeter pollen without swinging
+    // a corner into the wall. The extra margin allows for encoder/IMU noise.
+    static final double GARDEN_WALL_GAP=1.0;
+    static final double GARDEN_END_GAP=1.5;
+    static final double GARDEN_ANGLE_MARGIN=.55;
+    double gardenLimitHeading(double desired,double rowHeading){
+        double space=Math.min(Math.min(WALL-Math.abs(x),WALL-Math.abs(y)),
+                              side*x-CENTER_BUFFER)-GARDEN_ANGLE_MARGIN;
+        // On our square chassis, projected half-width is 9*(cos(a)+sin(a)).
+        double ratio=space/(Math.hypot(WIDTH,LENGTH)/2.0);
+        double limit=ratio>=1?45:Math.toDegrees(Math.asin(Math.max(0,ratio)))-45;
+        limit=Math.max(0,Math.min(32,limit*.75));
+        return wrap(rowHeading+clip(wrap(desired-rowHeading),limit));
+    }
+
+    double gardenCameraAngle(Ball b){
+        return CAMERA_YAW_SIGN*Math.toDegrees(Math.atan((b.x-CENTER)/
+                (CENTER/Math.tan(Math.toRadians(CAMERA_HFOV/2)))));
+    }
+
+    // End collection in the original V6 transit lane. Back away from the
+    // perimeter with a small, legal steering angle rather than turning
+    // sideways at the wall. Leave the actual return path unchanged.
+    void gardenLeaveWall(double rowY,double heading){
+        if(!active())return;
+        ElapsedTime timer=new ElapsedTime();
+        double dir=Math.cos(Math.toRadians(heading));
+        double wallSign=Math.signum(rowY);
+        try{
+            while(active() && timer.seconds()<2.4){
+                updatePose();
+                if(!active() || wallSign*y<=Math.abs(rowY)+.25)break;
+                state="COLLECT - CLEAR WALL FOR RETURN";
+                double offset=clip((rowY-y)*dir*(-1)*8.0,48);
+                double desired=gardenLimitHeading(wrap(heading+offset),heading);
+                double err=wrap(desired-h);
+                // Reverse makes the small wallward heading move the chassis infield.
+                drive(-.62,TURN_COMMAND_SIGN*clip(err*.036,.24));
+                report(x,rowY);sleep(15);
+            }
+        }finally{robot.stopDrive();updatePose();}
+    }
+    boolean collectRow(double startX,double endX,double rowY,double rowHeading){
+        Passage passage=new Passage(); ElapsedTime timer=new ElapsedTime();
+        double dir=Math.cos(Math.toRadians(rowHeading));
+        final double transitY=rowY;
+        // V6's row at 56.5 left 5.17 inches of chassis-to-wall gap.
+        // Use the scoop lane only for collection, then recover the V6 row.
+        rowY=Math.copySign(WALL-WIDTH/2-GARDEN_WALL_GAP,rowY);
+        endX=Math.copySign(WALL-LENGTH/2-GARDEN_END_GAP,endX);
+        boolean forward=true; double switchAt=-1, pickupUntil=-1, lastSeen=-10;
+        double aim=rowHeading; int lastId=-1, lastCount=count;
+        double backupX=0, backupStarted=0, closeSince=-1;
+        double progressX=x, progressY=y, lastMotion=0;
+        boolean recovering=false, precision=false;
+        int scanPhase=0, scanAttempts=0; double scanBase=0, scanStart=0, huntHeading=0, huntX=0, huntY=0;
+        int scanFrame=0; boolean scanSettled=false;
+        robot.setIntake(RobotHardware.INTAKE_POWER);
+        try {
+            while(active() && count<3 && match.seconds()<collectionDeadline()){
+                updatePose(); double now=timer.seconds();
+                if(Math.hypot(x-progressX,y-progressY)>=.45){progressX=x;progressY=y;lastMotion=now;}
+                double cm=sensor.getDistance(DistanceUnit.CM);
+                int red=sensor.red(), green=sensor.green(), blue=sensor.blue();
+                boolean yellow=red>blue*1.35 && green>blue*1.25 && red+green>=20;
+                if(passage.update(cm,threshold,now,yellow))count=Math.min(3,count+1);
+                telemetry.addData("Counter sensor cm / RGB","%.2f / %d %d %d",cm,red,green,blue);
+                telemetry.addData("Counter state",passage.occupied?"LATCHED - WAIT CLEAR":"READY");
+                telemetry.addData("Pollen passages",count+" / 3");
+                if(count>=3)break;
+                if(count>0)precision=true;
+                if(count!=lastCount){scanAttempts=0;lastCount=count;lastId=-1;pickupUntil=-1;lastSeen=-10;closeSince=-1;}
+                Frame f=vision==null?null:vision.frame;
+                boolean fresh=f!=null && f.number>0 && System.nanoTime()-f.updated<500000000L;
+                Ball best=null; double score=-Double.MAX_VALUE;
+                if(fresh && (forward || scanPhase!=0)){
+                    for(Ball ball:f.balls){
+                        // Avoid repeatedly targeting an already-held ball clipped
+                        // by the bottom edge, but keep tracking an active pickup.
+                        if(ball.y>=ENTRY_Y && Math.abs(ball.x-CENTER)<HALF_WIDTH
+                            && ball.r.y+ball.r.height>=475 && ball.id!=lastId)continue;
+                        double value=ball.r.y+ball.r.height-.30*Math.abs(ball.x-CENTER)+(ball.id==lastId?15:0);
+                        if(value>score){score=value;best=ball;}
+                    }
+                }
+                // After a stalled pickup, inspect both sides using the same pose estimate.
+                // Prefer the open-field side first; mirror the scan for BLUE.
+                if(scanPhase!=0){
+                    double inward = Math.signum(rowY)*dir>0 ? -1 : 1;
+                    if(scanPhase==1 || scanPhase==2){
+                        double targetHeading=gardenLimitHeading(wrap(scanBase+inward*(scanPhase==1?30:-30)),rowHeading);
+                        double err=wrap(targetHeading-h);
+                        state=scanPhase==1?"COLLECT - SCAN INFIELD":"COLLECT - SCAN OTHER SIDE";
+                        if(Math.abs(err)>4 && now-scanStart<.70){
+                            drive(0,TURN_COMMAND_SIGN*clip(err*.025,.48));
+                            report(x,y);sleep(15);continue;
+                        }
+                        robot.stopDrive();
+                        if(!scanSettled){scanSettled=true;scanFrame=f==null?0:f.number;scanStart=now-.70;continue;}
+                        if(now-scanStart<.90 && (!fresh || f.number<=scanFrame)){report(x,y);sleep(15);continue;}
+                        if(fresh && f.number>scanFrame && best!=null){
+                            double angle=gardenCameraAngle(best);
+                            huntHeading=wrap(h+angle);huntX=x;huntY=y;scanPhase=3;scanStart=now;
+                        }else if(scanPhase==1){scanPhase=2;scanSettled=false;scanStart=now;scanFrame=f==null?0:f.number;}
+                        else {scanPhase=4;scanStart=now;}
+                        continue;
+                    }
+                    if(scanPhase==3){
+                        state="COLLECT - SIDE PICKUP";
+                        if(best!=null){double angle=gardenCameraAngle(best);huntHeading=wrap(h+clip(angle,25));}
+                        double err=wrap(gardenLimitHeading(huntHeading,rowHeading)-h);
+                        if(now-scanStart<1.1 && Math.hypot(x-huntX,y-huntY)<12){
+                            drive(Math.abs(err)>18?0:.45,TURN_COMMAND_SIGN*clip(err*.030,.20));report(x,y);sleep(15);continue;
+                        }
+                        scanPhase=4;scanStart=now;robot.stopDrive();continue;
+                    }
+                    state="COLLECT - RESUME ROW";
+                    double err=wrap(rowHeading-h);
+                    if(Math.abs(err)>4 && now-scanStart<1.3){drive(0,TURN_COMMAND_SIGN*clip(err*.025,.48));report(x,y);sleep(15);continue;}
+                    robot.stopDrive();scanPhase=0;lastMotion=now;progressX=x;progressY=y;lastSeen=-10;pickupUntil=-1;switchAt=-1;continue;
+                }
+                double target=forward?endX:startX;
+                double remaining=(target-x)*dir*(forward?1:-1);
+                double rowCorrection=clip((rowY-y)*dir*(forward?1:-1)*6.5,30);
+                if(best!=null)precision=true;
+                double desired=wrap(rowHeading+rowCorrection), power=forward?(precision?.48:(fresh?.68:.45)):-.35;
+                telemetry.addData("Selected pollen ID",best==null?-1:best.id);
+                telemetry.addData("Collection speed",precision?"PRECISION":(fresh?"FAST SEARCH":"CAMERA WAIT - SLOW"));
+                if(best!=null){
+                    lastId=best.id;lastSeen=now;
+                    double angle=gardenCameraAngle(best);
+                    // Use the camera bearing, not an invented camera range. The
+                    // lane controller closes the wall gap even when a ball sits
+                    // at the extreme wall-side edge of the image.
+                    aim=wrap(h+angle);
+                    double cameraOffset=clip(wrap(aim-rowHeading),30);
+                    double wallError=Math.abs(rowY)-Math.abs(y);
+                    if(wallError>1.0)
+                        desired=wrap(rowHeading+clip(rowCorrection+.25*cameraOffset,30));
+                    else
+                        desired=wrap(rowHeading+clip(.80*cameraOffset+.85*rowCorrection,26));
+                    boolean near=best.r.y+best.r.height>=ENTRY_Y;
+                    boolean aligned=Math.abs(best.x-CENTER)<HALF_WIDTH;
+                    // Fast transit until a close target; only then slow for pickup.
+                    power=near?(aligned?.36:.30):.53;
+                    if(near){
+                        if(closeSince<0)closeSince=now;
+                        if(aligned)pickupUntil=now+.50;
+                    }else closeSince=-1;
+                    state="VISION - AIM AND COLLECT";
+                    telemetry.addData("Ball pixel / field bearing","%.0f / %.1f",best.x,aim);
+                }else if(forward && now<pickupUntil && now-lastSeen<.6){
+                    desired=wrap(rowHeading+clip(wrap(aim-rowHeading)*.65+rowCorrection*.70,26));power=.38;
+                    state="VISION - FINISH PICKUP";
+                }else{
+                    state=forward?(precision?"COLLECT - ROW SEARCH":"COLLECT - FAST SEARCH"):"COLLECT - BACKUP";
+                    if(now-lastSeen>.55)closeSince=-1;
+                }
+                // Do not back away simply because a distant ball has been seen
+                // for a long time. Retry only after an actual near pickup fails
+                // or the chassis has stopped progressing.
+                boolean pickupFailed=closeSince>=0 && now-closeSince>=1.10;
+                if(forward && !recovering && switchAt<0 && (now-lastMotion>=.80 || pickupFailed)){
+                    recovering=true; backupX=x; backupStarted=now;
+                    forward=false; switchAt=-1; lastId=-1; pickupUntil=-1;closeSince=-1;
+                }
+                if(recovering){
+                    state="COLLECT - SHORT RECOVERY";
+                    // Back straight enough to reacquire the ball; do not
+                    // waste the pickup window spinning against the wall.
+                    desired=gardenLimitHeading(rowHeading,rowHeading);power=-.52;
+                    if((backupX-x)*dir>=5 || now-backupStarted>=.90){
+                        robot.stopDrive(); recovering=false; forward=true;
+                        lastMotion=now; progressX=x; progressY=y; switchAt=-1; lastId=-1; pickupUntil=-1;
+                        // Only scan when the latest picture has no useful
+                        // target and space exists to turn. Otherwise retry the
+                        // wall lane immediately.
+                        scanAttempts++;
+                        boolean visible=fresh && !f.balls.isEmpty();
+                        double scanRoom=Math.abs(wrap(gardenLimitHeading(wrap(rowHeading+30),rowHeading)-rowHeading));
+                        if(scanAttempts>=2 && !visible && scanRoom>=10 && collectionDeadline()-match.seconds()>1.4){
+                            scanPhase=1;scanSettled=false;scanBase=rowHeading;scanStart=now;scanFrame=f==null?0:f.number;
+                        }
+                        sleep(40);
+                        // Reassess the forward view before spending time on a side scan.
+                        Frame after=vision==null?null:vision.frame;
+                        if(scanPhase==1 && after!=null && System.nanoTime()-after.updated<250000000L && after.number>scanFrame){
+                            for(Ball b:after.balls){
+                                if(Math.abs(b.x-CENTER)<120 && b.y<ENTRY_Y){scanPhase=0;break;}
+                            }
+                        }
+                        continue;
+                    }
+                    drive(power,TURN_COMMAND_SIGN*clip(wrap(desired-h)*.030,.18));
+                    report(backupX-dir*6,rowY);sleep(15);continue;
+                }
+                if(forward && remaining<=.35 && switchAt<0 && count<3){
+                    // Give a close corner ball a short intake dwell without
+                    // driving into the corner or turning in place.
+                    if(switchAt<0)switchAt=now+.30;
+                    robot.stopDrive();
+                }
+                if(remaining<=.35 && switchAt<0)switchAt=now+.30;
+                if(switchAt>=0){
+                    robot.stopDrive();
+                    if(now>=switchAt){
+                        if(forward){recovering=true;backupX=x;backupStarted=now;forward=false;}
+                        else forward=true;
+                        switchAt=-1;lastId=-1;pickupUntil=-1;closeSince=-1;
+                    }
+                }
+                else {
+                    // Smoothly flatten the heading as the wheels reach the
+                    // wall-side lane. The footprint-aware limit leaves room
+                    // for corners instead of suppressing wall-side steering
+                    // several inches too early.
+                    desired=gardenLimitHeading(desired,rowHeading);
+                    if(forward)power=Math.min(power,Math.max(.15,speedLimit(remaining,DECEL)/TOP_SPEED));
+                    double e=wrap(desired-h);
+                    if(Math.abs(e)>14)power=Math.copySign(Math.min(Math.abs(power),.34),power);
+                    drive(power,TURN_COMMAND_SIGN*clip(e*.032,.24));
+                }
+                telemetry.addData("Camera",fresh?"LIVE":"NO FRESH FRAME - ROW SEARCH");
+                telemetry.addData("Visible pollen",fresh?f.balls.size():0);
+                telemetry.addData("Collection wall clearance (estimated)","%.2f",WALL-Math.abs(y)-extent(h));
+                telemetry.addData("Collection lane Y",rowY);
+                telemetry.addData("Sensor cm",cm);report(target,rowY);sleep(15);
+            }
+        }finally{robot.stopDrive();robot.setIntake(0);updatePose();}
+        // Only exit the scoop lane if we moved toward the perimeter.
+        // Existing V6 transit and final IMU alignment run after this method.
+        if(active() && Math.abs(y)>Math.abs(transitY)+.25)
+            gardenLeaveWall(transitY,rowHeading);
+        return active() && count>=3;
+    }
+    @Override public void runOpMode(){robot.init(hardwareMap);robot.stopAll();try{
+        alliance=selectedAlliance();
+        sensor=hardwareMap.get(RevColorSensorV3.class,"pollenSensor");
+        // Start camera during INIT; camera failure does not prevent coordinate navigation.
+        try {vision=new Vision();portal=new VisionPortal.Builder()
+            .setCamera(hardwareMap.get(WebcamName.class,"Webcam 1"))
+            .setCameraResolution(new Size(640,480)).addProcessor(vision).build();
+            telemetry.addLine("Camera initialized; check live preview.");
+        }catch(RuntimeException ex){telemetry.addData("Camera unavailable",ex.getMessage());}
+        telemetry.addData("Alliance",alliance==0?"RED":"BLUE");
+        while(!isStarted()&&!isStopRequested()){
+            if(gamepad1.dpad_up)top=true;
+            if(gamepad1.dpad_down)top=false;
+            if(gamepad1.x)park=true;
+            if(gamepad1.b)park=false;
+            telemetry.addData("Alliance",alliance==0?"RED":"BLUE");
+            telemetry.addData("D-pad up/down",top?"TOP":"BOTTOM");
+            telemetry.addData("X park / B return",park?"PARK AFTER COLLECTION":"RETURN AND LAUNCH");
+            telemetry.update();sleep(20);
+        }
+        if(isStopRequested())return;
+        match=new ElapsedTime();
+        robot.setLauncherVelocity(TARGET_RPM * TICKS_PER_REV / 60.0);
+        initPose();
+        state="LAUNCH POSITION";
+        if(!leaveStartWall())return;
+        updatePose();launchX=x;launchY=y;launchH=h;launchPoseSaved=true;
+        state="FIRST LAUNCH";
+        if(!launchPreloads(sensor,DEFAULT_THRESHOLD_CM,true))failure="First launch not confirmed; continuing if time remains";
+        if(!active())return;
+        updatePose();
+        // Shallow departure keeps corners inside midfield before the wide turn.
+        state="GARDEN TRANSIT";
+        if(!leg(side*TURN_X,wallSide*41,true))return;
+        if(side!=wallSide){
+            if(!go(side*LANE_X,wallSide*41)||!go(side*LANE_X,side*44))return;
+        }
+        double rowHeading=side<0?180:0;
+        if(!go(side*33,side*ROW)||!turn(rowHeading))return;
+        state="COLLECT THREE";
+        boolean full=collectRow(side*33,side*56.5,side*ROW,rowHeading);
+        if(!active())return;
+        if(!full)mapWarning="Returning with "+count+" confirmed";
+        state="RETURN - TRANSIT CLEAR ROW";
+        if(park){
+            if(!go(side*LANE_X,side*ROW))return;
+            if(parkRobot())state="DONE - PARK TARGET";
+            return;
+        }
+        // Same-side return can skip the outer corridor if the complete
+        // segment and the initial rotation fit the field map.
+        if(side==wallSide && routeFits(side*TURN_X,wallSide*41)){
+            state="RETURN - TRANSIT SHORTCUT";
+            if(!go(side*TURN_X,wallSide*41))return;
+        }else{
+            if(!go(side*LANE_X,side*ROW))return;
+            state="RETURN - TRANSIT CORRIDOR";
+            if(!go(side*LANE_X,wallSide*41)||!go(side*TURN_X,wallSide*41))return;
+        }
+        if(!finishAtShootingPose())return;
+        state="SECOND LAUNCH";
+        boolean launched=launchPreloads(sensor,DEFAULT_THRESHOLD_CM,false);
+        state=launched?"DONE - SECOND LAUNCH":"STOPPED - SECOND LAUNCH UNCONFIRMED";
+        report(launchX,launchY);
+    }finally{robot.stopAll();if(portal!=null)portal.close();if(vision!=null)vision.release();telemetry.addData("Final state",state);telemetry.addData("Map warning",mapWarning);telemetry.addData("Result",failure.isEmpty()?(state.startsWith("DONE")?"Completed":"Stopped"):failure);telemetry.addData("Count",count);if(launchPoseSaved){telemetry.addData("Saved shooting pose","%.2f %.2f %.1f",launchX,launchY,wrap(-90-launchH));telemetry.addData("Return error inches","%.2f",Math.hypot(x-launchX,y-launchY));}else{telemetry.addData("Saved shooting pose","NOT REACHED");telemetry.addData("Return error inches","N/A");}telemetry.addData("Start heading error", "%.2f",wrap(h-startH));telemetry.addData("Final pose","%.2f %.2f %.1f",x,y,wrap(-90-h));telemetry.update();
+        // Keep the failure visible until STOP or the autonomous deadline. Motors are off.
+        while(match!=null && opModeIsActive() && match.seconds()<29){idle();sleep(50);}}}
+    // Return controller only. All first-launch, garden collection and transit
+    // settings remain unchanged. Work until the match deadline, not a
+    // separate final-alignment timeout.
+    // Stop chasing tiny odometry/IMU deviations once the robot is aligned.
+    static final double FINAL_POSITION_TOL = 1.25;
+    static final double FINAL_APPROACH_TOL = .95;
+    static final double FINAL_HEADING_TOL = 2.0;
+    static final double TRANSIT_HEADING_TOL = 1.5;
+
+    double returnHeading(){
+        return wrap(startH + YAW_SIGN*wrap(lastYaw-startYaw));
+    }
+
+    boolean returnSweepFits(double px,double py,double from,double to){
+        double delta=wrap(to-from);
+        int steps=Math.max(1,(int)Math.ceil(Math.abs(delta)));
+        for(int i=0;i<=steps;i++)
+            if(!fits(side,px,py,from+delta*i/steps))return false;
+        return true;
+    }
+
+    boolean returnLineFits(double tx,double ty,double heading){
+        double d=Math.hypot(tx-x,ty-y);
+        int steps=Math.max(1,(int)Math.ceil(d*4));
+        for(int i=0;i<=steps;i++){
+            double f=(double)i/steps;
+            if(!fits(side,x+(tx-x)*f,y+(ty-y)*f,heading))return false;
+        }
+        return true;
+    }
+
+    // Bounded, low-speed local drive for the final approach. Unlike drive(),
+    // a blocked correction does NOT invalidate the pose or abort autonomous.
+    boolean returnLocalDrive(double p,double steer){
+        if(!active()||!Double.isFinite(p)||!Double.isFinite(steer)){
+            robot.stopDrive();return false;
+        }
+        // Check the local footprint; slow a command near an actual boundary.
+        // Do not use the transit controller's full predicted braking arc.
+        for(double k=1;k>=.20;k*=.7){
+            double d=p*k*TOP_SPEED*.075;
+            double a=steer*k*TURN_RATE/TURN_COMMAND_SIGN*.075;
+            double px=x,py=y,heading=returnHeading();
+            boolean legal=fits(side,px,py,heading);
+            for(int j=1;j<=6 && legal;j++){
+                double mid=Math.toRadians(heading+a*(j-.5)/6);
+                px+=d*Math.cos(mid)/6;py+=d*Math.sin(mid)/6;
+                legal=fits(side,px,py,heading+a*j/6);
+            }
+            if(legal){
+                robot.arcadeDrive(p*k,steer*k);
+                return true;
+            }
+        }
+        robot.stopDrive();
+        mapWarning="Final approach: retrying blocked correction";
+        return false;
+    }
+
+    // Absolute IMU feedback, relative to the yaw captured when PLAY was pressed.
+    // Never reset yaw during a return. Applies identically to RED and BLUE.
+    boolean returnTurnTo(double target){
+        return returnTurnTo(target,TRANSIT_HEADING_TOL);
+    }
+
+    boolean returnTurnTo(double target,double tolerance){
+        ElapsedTime progress=new ElapsedTime(), settled=new ElapsedTime();
+        double best=Double.POSITIVE_INFINITY;
+        boolean holding=false;
+        try{
+            while(active()){
+                updatePose();
+                if(!active())break;
+                double heading=returnHeading(),error=wrap(target-heading);
+                double magnitude=Math.abs(error);
+                telemetry.addData("Final IMU target / actual","%.1f / %.1f",target,heading);
+                telemetry.addData("Final IMU error", "%.2f",error);
+                if(magnitude<=tolerance){
+                    robot.stopDrive();
+                    if(Math.abs(omega)<5){
+                        if(!holding){settled.reset();holding=true;}
+                        if(settled.seconds()>=.10)return true;
+                    }else holding=false;
+                }else{
+                    holding=false;
+                    if(!returnSweepFits(x,y,heading,target)){
+                        mapWarning="Final turn needs more space";
+                        return false;
+                    }
+                    if(magnitude<best-.25){best=magnitude;progress.reset();}
+                    // Brake if already rotating rapidly into the final few degrees.
+                    if(omega*error>0 && magnitude<9 && Math.abs(omega)>18)
+                        robot.stopDrive();
+                    else {
+                        double power=Math.copySign(Math.min(.52,Math.max(.18,magnitude*.022)),error);
+                        if(!returnLocalDrive(0,TURN_COMMAND_SIGN*power))return false;
+                    }
+                }
+                if(progress.seconds()>1.1)return false; // retry, NOT a mission abort
+                report(launchX,launchY);sleep(12);
+            }
+            return false;
+        }finally{robot.stopDrive();updatePose();}
+    }
+
+    // Drive a single straight, heading-controlled segment. For the shooting
+    // pose choose the direction that already points the intake toward the
+    // original audience wall, leaving only a small final IMU correction.
+    boolean returnMoveTo(double tx,double ty,boolean shooting,double maxPower){
+        updatePose();
+        double distance=Math.hypot(tx-x,ty-y);
+        double tolerance=shooting?FINAL_APPROACH_TOL:.85;
+        if(distance<=tolerance)return active();
+        double bearing=Math.toDegrees(Math.atan2(ty-y,tx-x));
+        double preferred=shooting?startH:returnHeading();
+        boolean reverse=Math.abs(wrap(bearing-preferred))>90;
+        double target=wrap(bearing+(reverse?180:0));
+        if(!returnSweepFits(x,y,returnHeading(),target)
+            || !returnLineFits(tx,ty,target)
+            || (shooting&&!returnSweepFits(tx,ty,target,startH)))return false;
+
+        if(!returnTurnTo(target))return false;
+        updatePose();
+        // Recompute the segment after the turn (wheel scrub can move the center).
+        final double ux=Math.cos(Math.toRadians(bearing)),uy=Math.sin(Math.toRadians(bearing));
+        ElapsedTime progress=new ElapsedTime();
+        double best=Math.hypot(tx-x,ty-y);
+        boolean brakingAtTarget=false;
+        try{
+            while(active()){
+                updatePose();
+                if(!active())break;
+                double dx=tx-x,dy=ty-y;
+                distance=Math.hypot(dx,dy);
+                if(distance<=tolerance || (shooting && brakingAtTarget && distance<=FINAL_POSITION_TOL)){
+                    brakingAtTarget=true;
+                    robot.stopDrive();
+                    if(Math.abs(velocity)<1.2 && Math.abs(omega)<6)return true;
+                }else{
+                    brakingAtTarget=false;
+                    if(distance<best-.12){best=distance;progress.reset();}
+                    double remaining=dx*ux+dy*uy;
+                    double cross=dy*ux-dx*uy;
+                    // If we overshot or drifted laterally, replan rather than
+                    // spinning sideways on the narrow shooting tile.
+                    if(remaining<-.35 || (Math.abs(remaining)<.4 && Math.abs(cross)>tolerance))return false;
+                    double aim=wrap(target+clip(cross*4.0,10.0));
+                    double error=wrap(aim-returnHeading());
+                    double limit=speedLimit(distance,DECEL);
+                    double power=Math.max(.15,Math.min(maxPower,limit/TOP_SPEED));
+                    if(Math.abs(error)>16){
+                        if(!returnTurnTo(aim))return false;
+                        continue;
+                    }
+                    if(Math.abs(velocity)>limit+1.0 && velocity*(reverse?-1:1)>0)
+                        robot.stopDrive();
+                    else if(!returnLocalDrive((reverse?-1:1)*power,TURN_COMMAND_SIGN*clip(error*.025,.20)))
+                        return false;
+                }
+                if(progress.seconds()>1.15)return false;
+                telemetry.addData("Final position error inches","%.2f",distance);
+                report(tx,ty);sleep(12);
+            }
+            return false;
+        }finally{robot.stopDrive();updatePose();}
+    }
+
+    // Find nearby rotation clearance rather than force a big turn on a tile
+    // that is too narrow. First prefer the normal return staging point. If
+    // the robot is already sideways, retreat along its current wheel axis.
+    boolean returnGetClearance(){
+        state="RETURN - RETRY FROM CLEARANCE";
+        double stagingX=side*TURN_X,stagingY=wallSide*41.0;
+        if(Math.hypot(stagingX-x,stagingY-y)>.85
+            && returnMoveTo(stagingX,stagingY,false,.72))return true;
+        if(!active())return false;
+        updatePose();
+        double heading=returnHeading(),rad=Math.toRadians(heading);
+        double best=Double.POSITIVE_INFINITY,tx=0,ty=0;
+        double radius=extent(45);
+        for(int n=2;n<=24;n++){
+            for(int sign:new int[]{-1,1}){
+                double cx=x+sign*n*Math.cos(rad),cy=y+sign*n*Math.sin(rad);
+                if(side*cx<radius+CENTER_BUFFER+.3 || Math.abs(cx)+radius>WALL-.3
+                    || Math.abs(cy)+radius>WALL-.3
+                    || (Math.abs(cx)<=HIVE_X+radius+.3 && Math.abs(cy)<=HIVE_Y+radius+.3))continue;
+                if(!returnLineFits(cx,cy,heading))continue;
+                double score=n+.12*Math.hypot(stagingX-cx,stagingY-cy);
+                if(score<best){best=score;tx=cx;ty=cy;}
+            }
+        }
+        if(Double.isFinite(best))return returnMoveTo(tx,ty,false,.55);
+        return false;
+    }
+
+    boolean finishAtShootingPose(){
+        try{
+            while(active()){
+                updatePose();
+                if(!active())break;
+                double distance=Math.hypot(launchX-x,launchY-y);
+                state="RETURN - FINAL POSITION";
+                if(distance>FINAL_POSITION_TOL){
+                    if(!returnMoveTo(launchX,launchY,true,.78)){
+                        if(!active())break;
+                        returnGetClearance();
+                        report(launchX,launchY);sleep(12);continue;
+                    }
+                }
+                if(!active())break;
+                state="RETURN - FINAL IMU ALIGNMENT";
+                // One final absolute-IMU alignment. The wider acceptance window
+                // prevents tiny corrections from consuming the shooting time.
+                if(returnTurnTo(startH,FINAL_HEADING_TOL)){
+                    updatePose();
+                    double error=Math.abs(wrap(startH-returnHeading()));
+                    if(active()&&Math.hypot(x-launchX,y-launchY)<=FINAL_POSITION_TOL
+                        && error<=FINAL_HEADING_TOL){
+                        robot.stopDrive();mapWarning="";
+                        return true;
+                    }
+                    // Reposition only if turning moved the robot beyond the 1.25-inch window.
+                }else if(active()){
+                    returnGetClearance();
+                }
+                report(launchX,launchY);sleep(12);
+            }
+            return fail("Return not confirmed before autonomous deadline");
+        }finally{robot.stopDrive();updatePose();}
+    }
+    private boolean launchPreloads(RevColorSensorV3 sensor,double threshold,boolean positionFirst){
+        int count=0, entries=0;
+        long samples=0;
+        double minDistance=Double.POSITIVE_INFINITY,maxDistance=Double.NEGATIVE_INFINITY,sampleRate=0,rpm=0;
+        String result="Launch incomplete";
+        try {
+            robot.stopDrive();
+            telemetry.addLine(positionFirst?"First stationary launch":"Second stationary launch");
+            telemetry.update();
+            robot.setFeeder(0);
+            robot.setIntake(0);
+            // Spin up during positioning; feeding remains disabled until stopped.
+            robot.setLauncherVelocity(TARGET_RPM * TICKS_PER_REV / 60.0);
+            ElapsedTime positioningTimer = new ElapsedTime();
+            // Positioning is handled by the coordinate routine.
+            robot.stopDrive();
+            if (!active()) return false;
+            final double positioningSeconds = positioningTimer.seconds();
+            // Reassert velocity after drive stop in case hardware stop affects launcher.
+            robot.setLauncherVelocity(TARGET_RPM * TICKS_PER_REV / 60.0);
+            ElapsedTime timer = new ElapsedTime();
+            ElapsedTime display = new ElapsedTime();
+            boolean armed = false, present = false, feeding = false, intakeOn = false;
+            double feederSince = 0, pulseSince = 0, nextPulse = 0, finalSince = -1;
+            boolean finalClearing = false;
+            ElapsedTime rpmTimer = new ElapsedTime();
+            // Start the feeder immediately after positioning if the launcher is ready.
+            // Sample the preloaded sensor BEFORE enabling the feeder.
+            double preloadCm = sensor.getDistance(DistanceUnit.CM);
+            present = isNear(preloadCm,threshold);
+            armed = present || isClear(preloadCm,threshold);
+            if (present) entries++;
+            rpm = robot.getLauncherVelocity() * 60.0 / TICKS_PER_REV;
+            final double rpmAtStop = rpm;
+            double firstFeedAt = -1;
+            boolean spunUp = rpm >= MIN_RPM;
+            if (spunUp && active()) {
+                robot.setFeeder(RobotHardware.FEEDER_POWER);
+                feeding = true;
+                feederSince = timer.seconds();
+                firstFeedAt = feederSince;
+            }
+            boolean firstRpm = true;
+            double nearSince = -1, clearSince = -1;
+            double activeFeedSeconds = 0, lastLoop = 0, clearFeedSince = -1;
+            final double exitSec = positionFirst ? FIRST_EXIT_SEC : FINAL_CLEAR_SEC;
+            final double pulseSec = positionFirst ? FIRST_INTAKE_PULSE_SEC : INTAKE_PULSE_SEC;
+            final double restSec = positionFirst ? FIRST_INTAKE_REST_SEC : INTAKE_REST_SEC;
+            int rpmDips = 0;
+            boolean rpmDipArmed = false;
+            while (active() && (finalClearing
+                    ? timer.seconds() < finalSince + exitSec
+                    : timer.seconds() < (positionFirst ? TIMEOUT_SEC : 7.0))) {
+
+                double cm = sensor.getDistance(DistanceUnit.CM);
+                boolean valid = Double.isFinite(cm) && cm > 0;
+                samples++;
+                if (valid) {
+                    minDistance = Math.min(minDistance, cm);
+                    maxDistance = Math.max(maxDistance, cm);
+                }
+                sampleRate = samples / Math.max(0.001, timer.seconds());
+                boolean clear = isClear(cm,threshold);
+                double now = timer.seconds();
+                boolean near = isNear(cm,threshold);
+                nearSince = near ? (nearSince < 0 ? now : nearSince) : -1;
+                clearSince = clear ? (clearSince < 0 ? now : clearSince) : -1;
+                if (!finalClearing && clearSince >= 0 && now - clearSince >= LAUNCH_DEBOUNCE_SEC) {
+                    if (armed && present && firstFeedAt >= 0) {
+                        if (count < TARGET_COUNT) count++;
+                        nextPulse = now + (positionFirst ? FIRST_CLEAR_SEC : CLEAR_SEC);
+                    }
+                    present = false;
+                    armed = true;
+                } else if (!finalClearing && nearSince >= 0 && now - nearSince >= LAUNCH_DEBOUNCE_SEC) {
+                    armed = true;
+                    if (!present) entries++;
+                    present = true;
+                }
+                if (clear && feeding && !present) {
+                    if (clearFeedSince < 0) clearFeedSince = now;
+                } else clearFeedSince = -1;
+                if (count >= TARGET_COUNT && !finalClearing) {
+                    robot.setIntake(0);
+                    intakeOn = false;
+                    if (positionFirst) {
+                        robot.setFeeder(0);
+                        feeding = false;
+                    }
+                    finalClearing = true;
+                    finalSince = now;
+                }
+                if (finalClearing && now - finalSince >= exitSec) {
+                    result = "Three passages detected";
+                    break;
+                }
+                if (firstRpm || rpmTimer.milliseconds() >= 50) {
+                    rpm = robot.getLauncherVelocity() * 60.0 / TICKS_PER_REV;
+                    rpmTimer.reset();
+                    firstRpm = false;
+                }
+                // Initial spin-up, then allow normal speed dips between shots.
+                if (rpm >= MIN_RPM) spunUp = true;
+                // RPM dips are diagnostic only: never double-count sensor passages.
+                if (rpm >= MIN_RPM) rpmDipArmed = true;
+                if (rpmDipArmed && rpm < 2350 && firstFeedAt >= 0) {
+                    rpmDips++; rpmDipArmed = false;
+                }
+                boolean enable = spunUp && rpm >= MIN_RPM && !(positionFirst && finalClearing);
+                // Strict three-passage target: do not infer completion from an empty sensor.
+                if (feeding) activeFeedSeconds += Math.max(0, now - lastLoop);
+                lastLoop = now;
+                if (enable != feeding) {
+                    robot.setFeeder(enable ? RobotHardware.FEEDER_POWER : 0);
+                    feeding = enable;
+                    if (enable) { feederSince = now; if (firstFeedAt < 0) firstFeedAt = now; }
+                }
+                // Overhead sensor may see a stationary preload or intake paddle.
+                // Pulse intake independently of sensor occupancy, only while feeder is enabled.
+                boolean canIntake = enable && !finalClearing && now >= nextPulse
+                        && now - feederSince >= FEEDER_LEAD_SEC;
+                if (intakeOn && (!canIntake || now - pulseSince >= pulseSec)) {
+                    robot.setIntake(0);
+                    intakeOn = false;
+                    nextPulse = Math.max(nextPulse, now + restSec);
+                } else if (!intakeOn && canIntake) {
+                    robot.setIntake(RobotHardware.INTAKE_POWER);
+                    intakeOn = true;
+                    pulseSince = now;
+                }
+                // Limit display updates, not sensor polling.
+                if (display.milliseconds() >= 250) {
+                    telemetry.addData("Pollen count", "%d / %d", count, TARGET_COUNT);
+                    telemetry.addData("Positioning seconds", "%.2f", positioningSeconds);
+                    telemetry.addData("RPM at drive stop", "%.0f", rpmAtStop);
+                    telemetry.addData("First feed delay", "%.2f s", firstFeedAt < 0 ? now : firstFeedAt);
+                    telemetry.addData("Active feeder seconds", "%.1f", activeFeedSeconds);
+                    telemetry.addData("Clear feeding seconds", "%.2f", clearFeedSince<0?0:now-clearFeedSince);
+                    telemetry.addData("RPM dips (diagnostic)", rpmDips);
+                    telemetry.addData("RPM", "%.0f / %.0f", rpm, TARGET_RPM);
+                    telemetry.addData("Distance cm", "%.2f", cm);
+                    telemetry.addData("Threshold cm", "%.1f", threshold);
+                    telemetry.addData("Sensor", present ? "BALL DETECTED" : armed ? "CLEAR / WAITING" : "CLEAR PATH TO ARM");
+                    telemetry.addData("Feeding", feeding ? "ON" : !spunUp ? "WAITING FOR SPIN-UP" : "LOW RPM - RECOVERING");
+                    telemetry.addData("Intake", intakeOn ? "PULSE ON" : "OFF / WAITING");
+                    telemetry.addData("Final clearing", finalClearing);
+                    if (finalClearing) telemetry.addData("Clear seconds remaining", "%.1f", Math.max(0, exitSec - (now - finalSince)));
+                    telemetry.addData("Detection entries", entries);
+                    telemetry.addData("Reads/sec", "%.1f", sampleRate);
+                    telemetry.addData("Min / max finite cm", "%.2f / %.2f", minDistance, maxDistance);
+                    telemetry.addData("Elapsed seconds", "%.1f", timer.seconds());
+                    telemetry.addLine("STOP: end autonomous");
+                    telemetry.update();
+                    display.reset();
+                }
+                sleep(10);
+            }
+            if (finalClearing && timer.seconds() >= finalSince + exitSec
+                    && active() && !result.equals("Manual abort")) {
+                result = "Three passages detected";
+            } else if (!finalClearing && timer.seconds() >= (positionFirst ? TIMEOUT_SEC : 7.0)
+                    && !result.equals("Manual abort")) {
+                result = "Safety timeout";
+            }
+            boolean success=active() && !result.equals("Manual abort") && finalClearing && timer.seconds()>=finalSince+exitSec && count>=TARGET_COUNT;
+            telemetry.addData("Launch result",success?"Three passages; exit clearing completed":result);
+            telemetry.addData("Launch passages",count);
+            telemetry.addData("Match seconds remaining", "%.1f", 29-match.seconds());
+            telemetry.addData("Transition", success ? "READY FOR TURN" : count<TARGET_COUNT ? "COUNT UNVERIFIED" : "BLOCKED: clearing incomplete or match ended");telemetry.update();
+            return success;
+        } finally {robot.stopAll();robot.retractPusher();}
+    }
+    private boolean isNear(double cm,double threshold){return Double.isFinite(cm)&&cm>0&&cm<=threshold;}
+    private boolean isClear(double cm,double threshold){return cm==Double.POSITIVE_INFINITY||(Double.isFinite(cm)&&cm>=threshold+HYSTERESIS_CM);}
+    // Count on confirmed arrival, not departure. Never count a held ball twice.
+    private static class Passage {
+        boolean occupied=false;
+        double nearSince=-1, clearSince=-1;
+        boolean update(double cm,double threshold,double now,boolean yellow){
+            boolean finite=Double.isFinite(cm) && cm>0;
+            boolean near=finite && (cm<=threshold || (yellow && cm<=threshold+2.0));
+            boolean clear=cm==Double.POSITIVE_INFINITY || (finite && cm>=threshold+0.5 && !near);
+            if(occupied){
+                clearSince=clear?(clearSince<0?now:clearSince):-1;
+                if(clearSince>=0 && now-clearSince>=.025){
+                    occupied=false;nearSince=-1;clearSince=-1;
+                }
+                return false;
+            }
+            nearSince=near?(nearSince<0?now:nearSince):-1;
+            if(near && (yellow || now-nearSince>=.025)){
+                occupied=true;clearSince=-1;return true;
+            }
+            return false;
+        }
+    }
+    private static class Ball {
+        final Rect r;final double x,y,area;final int id;
+        Ball(Rect r,double area,int id) {this.r=r;this.area=area;this.id=id;x=r.x+r.width/2.0;y=r.y+r.height/2.0;}
+    }
+    private static class Track {
+        Ball ball;int missed;
+        Track(Ball b){ball=b;}
+    }
+    private static class Frame {
+        final List<Ball> balls;final long updated;final int number;final boolean entryYellow;
+        Frame(List<Ball> b,long u,int n,boolean yellow){entryYellow=yellow;balls=Collections.unmodifiableList(b);updated=u;number=n;}
+    }
+    private static class Vision implements VisionProcessor {
+        volatile Frame frame=new Frame(Collections.emptyList(),0,0,false);
+        private final Mat hsv=new Mat(),mask=new Mat(),hierarchy=new Mat();
+        private final Mat kernel=Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE,new org.opencv.core.Size(3,3));
+        private final List<Track> tracks=new ArrayList<>();
+        private int seq,nextId=1;
+        @Override public void init(int w,int h,CameraCalibration c){}
+        @Override public synchronized Object processFrame(Mat input,long captureTimeNanos) {
+            Imgproc.cvtColor(input,hsv,Imgproc.COLOR_RGB2HSV);
+            Core.inRange(hsv,new Scalar(18,65,75),new Scalar(55,255,255),mask);
+            Imgproc.medianBlur(mask,mask,3); // Avoid closing gaps between neighboring pollen.
+            List<MatOfPoint> contours=new ArrayList<>();List<Ball> detections=new ArrayList<>();
+            Imgproc.findContours(mask,contours,hierarchy,Imgproc.RETR_EXTERNAL,Imgproc.CHAIN_APPROX_SIMPLE);
+            boolean entryYellow=false;
+            for(MatOfPoint c:contours) {
+                double a=Imgproc.contourArea(c);Rect r=Imgproc.boundingRect(c);double ratio=r.width/(double)Math.max(1,r.height);
+                boolean near=r.y+r.height>=ENTRY_Y && Math.abs(r.x+r.width/2.0-CENTER)<=HALF_WIDTH;
+                if(near && a>=350)entryYellow=true;
+                if(a>=180 && a<=100000 && !splitContour(c,r,detections) && ((ratio>=.55 && ratio<=1.8 && a/(r.width*(double)r.height)>.40) || (near && a>=700 && ratio>=.25 && ratio<=5 && a/(r.width*(double)r.height)>.20))) detections.add(new Ball(r,a,-1));
+                c.release();
+            }
+            // Greedy global one-to-one matching with position and area gates.
+            List<Ball> visible=new ArrayList<>();boolean[] used=new boolean[detections.size()];
+            Set<Track> matched=new HashSet<>();
+            while(true) {
+                Track bestTrack=null;int bestIndex=-1;double best=Double.POSITIVE_INFINITY;
+                for(Track t:tracks) if(!matched.contains(t)) {
+                    for(int i=0;i<detections.size();i++) if(!used[i]) {
+                        Ball d=detections.get(i),p=t.ball;
+                        double distance=Math.hypot(d.x-p.x,d.y-p.y),ratio=d.area/p.area;
+                        if(distance>100+10*t.missed || ratio<.25 || ratio>4.0) continue;
+                        double cost=distance+25*Math.abs(Math.log(ratio));
+                        if(cost<best){best=cost;bestTrack=t;bestIndex=i;}
+                    }
+                }
+                if(bestTrack==null) break;
+                Ball d=detections.get(bestIndex);Ball b=new Ball(d.r,d.area,bestTrack.ball.id);
+                bestTrack.ball=b;bestTrack.missed=0;matched.add(bestTrack);used[bestIndex]=true;visible.add(b);
+            }
+            Iterator<Track> it=tracks.iterator();
+            while(it.hasNext()){Track t=it.next();if(!matched.contains(t) && ++t.missed>10)it.remove();}
+            for(int i=0;i<detections.size();i++) if(!used[i]) {
+                Ball d=detections.get(i);Ball b=new Ball(d.r,d.area,nextId++);tracks.add(new Track(b));visible.add(b);
+            }
+            Frame f=new Frame(visible,System.nanoTime(),++seq,entryYellow);frame=f;return f;
+        }
+        // Filled silhouette removes pollen holes. Extract distance maxima with
+        // iterative suppression, then partition pixels by nearest normalized seed.
+        private boolean splitContour(MatOfPoint contour, Rect r, List<Ball> out) {
+            if(r.width<20 || r.height<20)return false;
+            Mat shape=Mat.zeros(r.height+4,r.width+4,CvType.CV_8UC1);
+            Mat dist=new Mat(), work=new Mat(), hierarchyLocal=new Mat();
+            try {
+                Imgproc.drawContours(shape,Collections.singletonList(contour),0,new Scalar(255),-1,
+                    Imgproc.LINE_8,hierarchyLocal,0,new Point(2-r.x,2-r.y));
+                Imgproc.distanceTransform(shape,dist,Imgproc.DIST_L2,5);
+                dist.copyTo(work);
+                double max=Core.minMaxLoc(dist).maxVal;
+                if(max<5)return false;
+                List<Point> centers=new ArrayList<>();List<Double> radii=new ArrayList<>();
+                for(int j=0;j<8;j++){
+                    Core.MinMaxLocResult peak=Core.minMaxLoc(work);
+                    if(peak.maxVal<Math.max(5,max*.52))break;
+                    Point pt=peak.maxLoc;double radius=peak.maxVal;
+                    boolean distinct=true;
+                    for(int k=0;k<centers.size();k++){
+                        Point q=centers.get(k);
+                        if(Math.hypot(pt.x-q.x,pt.y-q.y)<.80*(radius+radii.get(k)))distinct=false;
+                    }
+                    if(distinct){centers.add(pt);radii.add(radius);}
+                    Imgproc.circle(work,pt,(int)Math.ceil(radius*1.45),new Scalar(0),-1);
+                }
+                int n=centers.size();if(n<2)return false;
+                int w=shape.cols(),h=shape.rows();byte[] fg=new byte[w*h];shape.get(0,0,fg);
+                int[] x0=new int[n],y0=new int[n],x1=new int[n],y1=new int[n],area=new int[n];
+                Arrays.fill(x0,w);Arrays.fill(y0,h);
+                for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+                    if(fg[y*w+x]==0)continue;
+                    int best=0;double cost=Double.POSITIVE_INFINITY;
+                    for(int k=0;k<n;k++){
+                        Point q=centers.get(k);double d=Math.hypot(x-q.x,y-q.y)/radii.get(k);
+                        if(d<cost){cost=d;best=k;}
+                    }
+                    x0[best]=Math.min(x0[best],x);y0[best]=Math.min(y0[best],y);
+                    x1[best]=Math.max(x1[best],x);y1[best]=Math.max(y1[best],y);area[best]++;
+                }
+                List<Ball> parts=new ArrayList<>();
+                for(int k=0;k<n;k++){
+                    if(area[k]<180)continue;
+                    int bw=x1[k]-x0[k]+1,bh=y1[k]-y0[k]+1;
+                    double ratio=bw/(double)bh;
+                    if(ratio<.40 || ratio>2.5 || area[k]/(double)(bw*bh)<.30)continue;
+                    parts.add(new Ball(new Rect(r.x+x0[k]-2,r.y+y0[k]-2,bw,bh),area[k],-1));
+                }
+                if(parts.size()<2)return false;
+                out.addAll(parts);return true;
+            }finally{shape.release();dist.release();work.release();hierarchyLocal.release();}
+        }
+        @Override public void onDrawFrame(Canvas canvas,int w,int h,float scale,float density,Object context) {
+            if(!(context instanceof Frame))return;
+            Frame f=(Frame)context;Paint p=new Paint();p.setColor(Color.GREEN);p.setStrokeWidth(2*density);p.setStyle(Paint.Style.STROKE);
+            for(Ball b:f.balls) {
+                canvas.drawRect(b.r.x*scale,b.r.y*scale,(b.r.x+b.r.width)*scale,(b.r.y+b.r.height)*scale,p);
+                p.setStyle(Paint.Style.FILL);p.setTextSize(14*density);canvas.drawText("ID "+b.id,b.r.x*scale,Math.max(14*density,b.r.y*scale),p);p.setStyle(Paint.Style.STROKE);
+            }
+            p.setColor(Color.RED);canvas.drawRect((float)(CENTER-HALF_WIDTH)*scale,(float)ENTRY_Y*scale,(float)(CENTER+HALF_WIDTH)*scale,480*scale,p);
+        }
+        synchronized void release(){hsv.release();mask.release();hierarchy.release();kernel.release();}
+    }
+}
